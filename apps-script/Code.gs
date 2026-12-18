@@ -67,6 +67,11 @@ function doPost(event) {
           return createOrderAndDecrementStock_(request.products, request.orderRow, request.userUpdate);
         });
         break;
+      case "createPaidOrderAndDecrementStock":
+        data = withWriteLock_(function () {
+          return createPaidOrderAndDecrementStock_(request.products, request.orderRow);
+        });
+        break;
       default:
         throw new Error("Unknown Apps Script action.");
     }
@@ -254,6 +259,59 @@ function createOrderAndDecrementStock_(products, orderRow, userUpdate) {
       productsSheet.getRange(update.rowNumber, 8).setValue(update.oldStock);
     });
     usersSheet.getRange(userRowNumber, 1, 1, SHEET_HEADERS.Users.length).setValues([oldUserRow]);
+    SpreadsheetApp.flush();
+    throw error;
+  }
+  return true;
+}
+
+function createPaidOrderAndDecrementStock_(products, orderRow) {
+  if (!Array.isArray(products) || products.length === 0) throw new Error("The order has no sarees.");
+  const normalizedOrder = normalizeRow_("Orders", orderRow);
+  const productsSheet = getTab_("Products");
+  const ordersSheet = getTab_("Orders");
+  const lastOrderRow = ordersSheet.getLastRow();
+  if (lastOrderRow >= 2) {
+    const existingOrder = ordersSheet.getRange(2, 1, lastOrderRow - 1, 1).getDisplayValues()
+      .some(function (row) { return row[0] === normalizedOrder[0]; });
+    if (existingOrder) return true;
+  }
+
+  const lastProductRow = productsSheet.getLastRow();
+  const productRows = lastProductRow < 2
+    ? []
+    : productsSheet.getRange(2, 1, lastProductRow - 1, SHEET_HEADERS.Products.length).getValues();
+  const updates = products.map(function (item) {
+    const quantity = Number(item && item.quantity);
+    const variantCode = item && item.variantCode;
+    if (typeof variantCode !== "string" || !Number.isInteger(quantity) || quantity < 1) {
+      throw new Error("Invalid saree quantity in order.");
+    }
+    const index = productRows.findIndex(function (row) { return String(row[1]) === variantCode; });
+    if (index < 0 || String(productRows[index][9]).toLowerCase() === "false") {
+      throw new Error("Saree " + variantCode + " is no longer available.");
+    }
+    const stock = Number(productRows[index][7]);
+    if (!Number.isInteger(stock) || stock < quantity) {
+      throw new Error(stock > 0 ? "Only " + stock + " piece(s) remain for " + variantCode + "." : variantCode + " is out of stock.");
+    }
+    return { rowNumber: index + 2, oldStock: stock, newStock: stock - quantity };
+  });
+
+  let appendedOrderRow = 0;
+  try {
+    updates.forEach(function (update) {
+      productsSheet.getRange(update.rowNumber, 8).setValue(update.newStock);
+    });
+    SpreadsheetApp.flush();
+    ordersSheet.appendRow(normalizedOrder);
+    appendedOrderRow = ordersSheet.getLastRow();
+    SpreadsheetApp.flush();
+  } catch (error) {
+    updates.forEach(function (update) {
+      productsSheet.getRange(update.rowNumber, 8).setValue(update.oldStock);
+    });
+    if (appendedOrderRow) ordersSheet.deleteRow(appendedOrderRow);
     SpreadsheetApp.flush();
     throw error;
   }

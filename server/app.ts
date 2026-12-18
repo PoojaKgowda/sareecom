@@ -4,8 +4,8 @@ import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import bcrypt from "bcryptjs";
 import { ZodError } from "zod";
-import { addressSchema, cartSchema, categorySchema, credentialsSchema, orderStatusSchema, productSchema } from "./schemas.js";
-import { clearSessionCookie, issueSession, requireAdmin, requireAuth, setSessionCookie } from "./auth.js";
+import { addressSchema, cartSchema, categorySchema, checkoutSchema, credentialsSchema, orderStatusSchema, productSchema } from "./schemas.js";
+import { clearSessionCookie, issueSession, optionalAuth, requireAdmin, requireAuth, setSessionCookie } from "./auth.js";
 import {
   addCategory,
   createProduct,
@@ -18,11 +18,11 @@ import {
   saveUser,
   setProductStock,
   updateOrder,
-  userToRow,
 } from "./store.js";
-import { createOrderAndDecrementStock } from "./sheets.js";
+import { createPaidOrderAndDecrementStock } from "./sheets.js";
 import { initializeStore } from "./bootstrap.js";
 import type { Order, OrderItem, Product, User } from "./types.js";
+import { createCheckoutOrder, verifyCheckoutPayment } from "./payments.js";
 
 export const app = express();
 app.disable("x-powered-by");
@@ -31,6 +31,9 @@ app.use(helmet({
     directives: {
       defaultSrc: ["'self'"],
       imgSrc: ["'self'", "data:", "https:"],
+      scriptSrc: ["'self'", "https://checkout.razorpay.com"],
+      connectSrc: ["'self'", "https://api.razorpay.com", "https://*.razorpay.com"],
+      frameSrc: ["'self'", "https://api.razorpay.com", "https://*.razorpay.com"],
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
     },
@@ -142,6 +145,85 @@ app.get(
   }),
 );
 
+app.post(
+  "/api/payments/order",
+  optionalAuth,
+  asyncRoute(async (request, response) => {
+    const checkout = checkoutSchema.parse(request.body);
+    const paymentOrder = await createCheckoutOrder(checkout, await getProductRows(), request.user?.email || null);
+    response.status(201).json(paymentOrder);
+  }),
+);
+
+app.post(
+  "/api/payments/verify",
+  optionalAuth,
+  asyncRoute(async (request, response) => {
+    const result = await verifyCheckoutPayment(request.body);
+    const orderId = `ORD-${result.paymentId}`;
+    const existing = (await listOrders()).find((order) => order.orderId === orderId);
+    if (existing) {
+      await updateCustomerAfterPayment(request.user?.email, result.accountEmail, result.items, result.address);
+      const { sheetRow: _sheetRow, ...order } = existing;
+      response.json({ order });
+      return;
+    }
+
+    const order = await withStoreWriteLock(async () => {
+      const alreadyCreated = (await listOrders()).find((item) => item.orderId === orderId);
+      if (alreadyCreated) return alreadyCreated;
+      const stockUpdates = result.items.map(({ variantCode, quantity }) => ({ variantCode, quantity }));
+      const created: Order = {
+        orderId,
+        email: result.accountEmail || result.email,
+        items: result.items,
+        total: result.amountPaise / 100,
+        address: result.address,
+        status: "Placed",
+        carrier: "",
+        trackingNumber: "",
+        createdAt: new Date().toISOString(),
+      };
+      await createPaidOrderAndDecrementStock(
+        stockUpdates,
+        [
+          created.orderId,
+          created.email,
+          JSON.stringify(created.items),
+          String(created.total),
+          JSON.stringify(created.address),
+          created.status,
+          created.carrier,
+          created.trackingNumber,
+          created.createdAt,
+        ],
+      );
+      await updateCustomerAfterPayment(request.user?.email, result.accountEmail, result.items, result.address);
+      return created;
+    });
+    const { sheetRow: _sheetRow, ...publicOrder } = order as Order & { sheetRow?: number };
+    response.status(201).json({ order: publicOrder });
+  }),
+);
+
+async function updateCustomerAfterPayment(
+  authenticatedEmail: string | undefined,
+  checkoutEmail: string | null,
+  items: OrderItem[],
+  address: Order["address"],
+): Promise<void> {
+  if (!authenticatedEmail || authenticatedEmail !== checkoutEmail) return;
+  const record = await findUser(authenticatedEmail);
+  if (!record) return;
+  for (const item of items) {
+    const remaining = (record.user.cart[item.variantCode] || 0) - item.quantity;
+    if (remaining > 0) record.user.cart[item.variantCode] = remaining;
+    else delete record.user.cart[item.variantCode];
+  }
+  record.user.address = address;
+  await saveUser(record.user, record.sheetRow);
+}
+
 app.get(
   "/api/categories",
   asyncRoute(async (_request, response) => {
@@ -223,69 +305,6 @@ function withStoreWriteLock<T>(operation: () => Promise<T>): Promise<T> {
   storeWriteQueue = result.then(() => undefined, () => undefined);
   return result;
 }
-
-app.post(
-  "/api/orders",
-  requireAuth,
-  asyncRoute(async (request, response) => {
-    const address = addressSchema.parse(request.body);
-    const record = await findUser(request.user!.email);
-    if (!record) return response.status(404).json({ error: "Account not found." });
-    const order = await withStoreWriteLock(async () => {
-      const cart = record.user.cart;
-      const entries = Object.entries(cart).filter(([, quantity]) => quantity > 0);
-      if (!entries.length) throw Object.assign(new Error("Your cart is empty."), { status: 400 });
-      const rows = await getProductRows();
-      const items: OrderItem[] = [];
-      const stockUpdates: Array<{ variantCode: string; quantity: number }> = [];
-      for (const [variantCode, quantity] of entries) {
-        const row = rows.find(({ product }) => product.variantCode === variantCode && product.active);
-        if (!row) throw Object.assign(new Error(`Saree ${variantCode} is no longer available.`), { status: 409 });
-        if (row.product.stock < quantity) {
-          throw Object.assign(new Error(row.product.stock ? `Only ${row.product.stock} of ${row.product.name} (${row.product.color}) remain.` : `${row.product.name} (${row.product.color}) is out of stock.`), { status: 409 });
-        }
-        items.push({
-          variantCode,
-          name: row.product.name,
-          color: row.product.color,
-          quantity,
-          unitPrice: row.product.price,
-        });
-        stockUpdates.push({ variantCode, quantity });
-      }
-      const created: Order = {
-        orderId: `ORD-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
-        email: record.user.email,
-        items,
-        total: items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0),
-        address,
-        status: "Placed",
-        carrier: "",
-        trackingNumber: "",
-        createdAt: new Date().toISOString(),
-      };
-      record.user.cart = {};
-      record.user.address = address;
-      await createOrderAndDecrementStock(
-        stockUpdates,
-        [
-          created.orderId,
-          created.email,
-          JSON.stringify(created.items),
-          String(created.total),
-          JSON.stringify(created.address),
-          created.status,
-          created.carrier,
-          created.trackingNumber,
-          created.createdAt,
-        ],
-        { sheetRow: record.sheetRow, row: userToRow(record.user) },
-      );
-      return created;
-    });
-    response.status(201).json({ order });
-  }),
-);
 
 app.get(
   "/api/orders",

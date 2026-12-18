@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addressSchema, cartSchema, credentialsSchema, productSchema } from "./schemas.js";
+import { addressSchema, cartSchema, checkoutSchema, credentialsSchema, productSchema } from "./schemas.js";
 
 describe("store input validation", () => {
   it("normalizes emails and rejects weak passwords", () => {
@@ -31,6 +31,7 @@ describe("store input validation", () => {
 
   it("validates delivery address and quantity bounds", () => {
     expect(addressSchema.safeParse({
+      email: "customer@example.com",
       fullName: "A Customer",
       phone: "9876543210",
       street: "12 Market Road",
@@ -39,5 +40,19 @@ describe("store input validation", () => {
       postalCode: "600001",
     }).success).toBe(true);
     expect(cartSchema.safeParse({ variantCode: "LAN109-1", quantity: 0 }).success).toBe(false);
+    const checkout = {
+      address: {
+        email: "customer@example.com",
+        fullName: "A Customer",
+        phone: "9876543210",
+        street: "12 Market Road",
+        city: "Chennai",
+        region: "Tamil Nadu",
+        postalCode: "600001",
+      },
+      items: [{ variantCode: "LAN109-1", quantity: 1 }],
+    };
+    expect(checkoutSchema.safeParse(checkout).success).toBe(true);
+    expect(checkoutSchema.safeParse({ ...checkout, items: [...checkout.items, ...checkout.items] }).success).toBe(false);
   });
 });

@@ -3,6 +3,7 @@ import { api, ApiError, json } from "./api";
 
 type Role = "admin" | "customer";
 type Address = {
+  email: string;
   fullName: string;
   phone: string;
   street: string;
@@ -36,8 +37,58 @@ type Order = {
 };
 type Page = "shop" | "saved" | "cart" | "account" | "admin";
 
-const blankAddress: Address = { fullName: "", phone: "", street: "", city: "", region: "", postalCode: "" };
+type RazorpayResult = {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+};
+type RazorpayOptions = {
+  key: string;
+  amount: number;
+  currency: string;
+  name: string;
+  description: string;
+  order_id: string;
+  prefill: { name: string; email: string; contact: string };
+  handler: (result: RazorpayResult) => void | Promise<void>;
+  modal: { ondismiss: () => void };
+  theme: { color: string };
+};
+
+declare global {
+  interface Window {
+    Razorpay?: new (options: RazorpayOptions) => { open: () => void };
+  }
+}
+
+const blankAddress: Address = { email: "", fullName: "", phone: "", street: "", city: "", region: "", postalCode: "" };
 const money = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
+
+function storedGuestCart(): Record<string, number> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem("loom-aura-guest-cart") || "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    return Object.fromEntries(
+      Object.entries(saved).filter((entry): entry is [string, number] =>
+        typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
+      ),
+    );
+  } catch {
+    return {};
+  }
+}
+
+async function loadRazorpay(): Promise<void> {
+  if (window.Razorpay) return;
+  await new Promise<void>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.onload = () => window.Razorpay ? resolve() : reject(new Error("Razorpay checkout did not load."));
+    script.onerror = () => reject(new Error("Could not load Razorpay checkout. Check your internet connection and try again."));
+    document.body.appendChild(script);
+  });
+}
 
 function StockLabel({ stock }: { stock: number }) {
   if (stock === 0) return <span className="stock out">Out of stock</span>;
@@ -50,7 +101,8 @@ function App() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [user, setUser] = useState<User | null>(null);
-  const [cart, setCart] = useState<Record<string, number>>({});
+  const [guestCart, setGuestCart] = useState<Record<string, number>>(storedGuestCart);
+  const [cart, setCart] = useState<Record<string, number>>(storedGuestCart);
   const [wishlist, setWishlist] = useState<string[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [page, setPage] = useState<Page>("shop");
@@ -84,7 +136,6 @@ function App() {
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) {
         setUser(null);
-        setCart({});
         setWishlist([]);
         setOrders([]);
         return;
@@ -96,6 +147,15 @@ function App() {
   useEffect(() => {
     void Promise.all([refreshProducts(), refreshAccount()]).catch((cause: Error) => setError(cause.message));
   }, [refreshAccount, refreshProducts]);
+
+  useEffect(() => {
+    if (user) return;
+    try {
+      localStorage.setItem("loom-aura-guest-cart", JSON.stringify(guestCart));
+    } catch {
+      setError("Your guest bag could not be saved on this device.");
+    }
+  }, [guestCart, user]);
 
   const filteredProducts = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -131,13 +191,14 @@ function App() {
   }
 
   async function setQuantity(product: Product, quantity: number) {
-    if (!user) {
-      setAuthMode("login");
-      setError("Sign in to add a saree to your cart.");
-      return;
-    }
     if (quantity > product.stock) {
       setError(product.stock ? `Only ${product.stock} left in stock.` : "This saree is out of stock.");
+      return;
+    }
+    if (!user) {
+      const next = { ...guestCart, [product.variantCode]: quantity };
+      setGuestCart(next);
+      setCart(next);
       return;
     }
     await runAction(async () => {
@@ -164,13 +225,15 @@ function App() {
   }
 
   async function buyNow(product: Product) {
-    if (!user) {
-      setAuthMode("login");
-      setError("Sign in to place an order.");
-      return;
-    }
     if (product.stock < 1) {
       setError("This saree is out of stock.");
+      return;
+    }
+    if (!user) {
+      const next = { ...guestCart, [product.variantCode]: Math.max(guestCart[product.variantCode] || 0, 1) };
+      setGuestCart(next);
+      setCart(next);
+      setPage("cart");
       return;
     }
     await runAction(async () => {
@@ -196,7 +259,7 @@ function App() {
     await runAction(async () => {
       await api("/auth/logout", json("POST"));
       setUser(null);
-      setCart({});
+      setCart(guestCart);
       setWishlist([]);
       setOrders([]);
       setPage("shop");
@@ -204,14 +267,57 @@ function App() {
   }
 
   async function checkout(address: Address) {
+    let completed = false;
     await runAction(async () => {
-      const { order } = await api<{ order: Order }>("/orders", json("POST", address));
-      setOrders((current) => [order, ...current]);
-      setCart({});
-      setUser((current) => current ? { ...current, address } : current);
-      await refreshProducts();
-      setPage("account");
-    }, "Your order has been placed. You can follow its progress in My account.");
+      await loadRazorpay();
+      const checkout = await api<{ keyId: string; orderId: string; amount: number; currency: string; checkoutToken: string }>(
+        "/payments/order",
+        json("POST", {
+          address,
+          items: Object.entries(cart).map(([variantCode, quantity]) => ({ variantCode, quantity })),
+        }),
+      );
+      const RazorpayCheckout = window.Razorpay;
+      if (!RazorpayCheckout) throw new Error("Razorpay checkout did not load.");
+      const paid = await new Promise<boolean>((resolve, reject) => {
+        let verificationStarted = false;
+        const razorpay = new RazorpayCheckout({
+          key: checkout.keyId,
+          amount: checkout.amount,
+          currency: checkout.currency,
+          name: "Loom & Aura",
+          description: "Saree order",
+          order_id: checkout.orderId,
+          prefill: { name: address.fullName, email: address.email, contact: address.phone },
+          handler: async (payment) => {
+            if (verificationStarted) return;
+            verificationStarted = true;
+            try {
+              const { order } = await api<{ order: Order }>(
+                "/payments/verify",
+                json("POST", { ...payment, checkoutToken: checkout.checkoutToken }),
+              );
+              completed = true;
+              if (user) {
+                setOrders((current) => [order, ...current.filter((item) => item.orderId !== order.orderId)]);
+                setUser((current) => current ? { ...current, address } : current);
+              }
+              setCart({});
+              setGuestCart({});
+              void refreshProducts().catch((cause: Error) => setError(cause.message));
+              resolve(true);
+            } catch (cause) {
+              reject(cause);
+            }
+          },
+          modal: { ondismiss: () => { if (!verificationStarted) resolve(false); } },
+          theme: { color: "#513f37" },
+        });
+        razorpay.open();
+      });
+      if (!paid) setError("Payment was cancelled. Your bag is unchanged.");
+    });
+    if (completed) setNotice("Payment successful. Your order has been placed.");
   }
 
   async function saveAddress(address: Address) {
@@ -278,7 +384,23 @@ function App() {
           </article>)}</div> : <div className="empty-state"><span>♡</span><h3>{page === "saved" ? "Your saved list is waiting" : "Nothing in this little corner just yet"}</h3><p>{page === "saved" ? "Tap the heart on a saree to keep it close." : "Try another search or category."}</p><button className="text-button" onClick={() => navigate("shop")}>Back to the collection →</button></div>}
         </section>}
 
-        {page === "cart" && <section className="section-wrap account-section"><SectionTitle eyebrow="YOUR LITTLE BUNDLE" title="Shopping bag" subtitle="A beautiful choice, in the making." />{user ? <CartView items={cartItems} busy={busy} onQuantity={setQuantity} onRemove={(code) => void runAction(async () => { await api(`/cart/${encodeURIComponent(code)}`, json("DELETE")); setCart((current) => { const next = { ...current }; delete next[code]; return next; }); })} address={user.address} onCheckout={checkout} onShop={() => navigate("shop")} /> : <SignInPrompt onSignIn={() => setAuthMode("login")} />}</section>}
+        {page === "cart" && <section className="section-wrap account-section"><SectionTitle eyebrow="YOUR LITTLE BUNDLE" title="Shopping bag" subtitle="A beautiful choice, in the making." /><CartView items={cartItems} busy={busy} onQuantity={setQuantity} onRemove={(code) => {
+          if (!user) {
+            const next = { ...guestCart };
+            delete next[code];
+            setGuestCart(next);
+            setCart(next);
+          } else {
+            void runAction(async () => {
+              await api(`/cart/${encodeURIComponent(code)}`, json("DELETE"));
+              setCart((current) => {
+                const next = { ...current };
+                delete next[code];
+                return next;
+              });
+            });
+          }
+        }} address={user?.address ? { ...blankAddress, ...user.address, email: user.address.email || user.email } : blankAddress} onCheckout={checkout} onShop={() => navigate("shop")} /></section>}
 
         {page === "account" && <section className="section-wrap account-section"><SectionTitle eyebrow="YOUR LOOM & AURA" title={`Hello, ${user?.name || "there"}`} subtitle="Your orders, address, and delivery updates—all together." />{user ? <AccountView user={user} orders={orders} busy={busy} onSaveAddress={saveAddress} onRefresh={() => void runAction(refreshOrders)} onSignOut={signOut} /> : <SignInPrompt onSignIn={() => setAuthMode("login")} />}</section>}
 
@@ -308,6 +430,7 @@ function Field({ label, name, type = "text", required = false, autoComplete, min
 function AddressFields({ value, onChange }: { value: Address; onChange: (address: Address) => void }) {
   const update = (key: keyof Address, next: string) => onChange({ ...value, [key]: next });
   return <div className="address-grid">
+    <label className="field full-span">Email address<input required type="email" value={value.email} onChange={(event) => update("email", event.target.value)} autoComplete="email" /></label>
     <label className="field">Full name<input required value={value.fullName} onChange={(event) => update("fullName", event.target.value)} autoComplete="name" /></label>
     <label className="field">Phone number<input required value={value.phone} onChange={(event) => update("phone", event.target.value)} autoComplete="tel" /></label>
     <label className="field full-span">Street address<input required value={value.street} onChange={(event) => update("street", event.target.value)} autoComplete="street-address" /></label>
@@ -326,10 +449,10 @@ function CartView({ items, busy, onQuantity, onRemove, address, onCheckout, onSh
   onCheckout: (address: Address) => void;
   onShop: () => void;
 }) {
-  const [shipping, setShipping] = useState(address || blankAddress);
+  const [shipping, setShipping] = useState(address ? { ...blankAddress, ...address } : blankAddress);
   const total = items.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
   if (!items.length) return <div className="empty-state"><span>♧</span><h3>Your bag is taking a little breather</h3><p>When something feels just right, you’ll find it here.</p><button className="text-button" onClick={onShop}>Explore sarees →</button></div>;
-  return <div className="cart-layout"><div className="cart-list">{items.map(({ product, quantity }) => <article className="cart-item" key={product.variantCode}><div className="cart-thumb">{product.imageUrl ? <img src={product.imageUrl} alt="" /> : <span>✳</span>}</div><div className="cart-details"><span className="product-category">{product.variantCode} · {product.color}</span><h3>{product.name}</h3><strong>{money.format(product.price)}</strong><StockLabel stock={product.stock} /><div className="quantity-control"><button aria-label="Remove one" onClick={() => quantity <= 1 ? onRemove(product.variantCode) : onQuantity(product, quantity - 1)}>−</button><span>{quantity}</span><button aria-label="Add one" disabled={quantity >= product.stock} onClick={() => onQuantity(product, quantity + 1)}>＋</button><button className="remove-link" onClick={() => onRemove(product.variantCode)}>Remove</button></div></div><strong className="line-total">{money.format(product.price * quantity)}</strong></article>)}</div><aside className="checkout-card"><span className="eyebrow">DELIVERY DETAILS</span><h3>Where should we send it?</h3><form className="form-stack" onSubmit={(event) => { event.preventDefault(); onCheckout(shipping); }}><AddressFields value={shipping} onChange={setShipping} /><div className="checkout-total"><span>Order total</span><strong>{money.format(total)}</strong></div><p className="offline-note">Payment is not collected in this store. The team will follow up with you to arrange it.</p><button className="button button-dark full-button" disabled={busy}>{busy ? "Placing order..." : "Place order"}</button></form></aside></div>;
+  return <div className="cart-layout"><div className="cart-list">{items.map(({ product, quantity }) => <article className="cart-item" key={product.variantCode}><div className="cart-thumb">{product.imageUrl ? <img src={product.imageUrl} alt="" /> : <span>✳</span>}</div><div className="cart-details"><span className="product-category">{product.variantCode} · {product.color}</span><h3>{product.name}</h3><strong>{money.format(product.price)}</strong><StockLabel stock={product.stock} /><div className="quantity-control"><button aria-label="Remove one" onClick={() => quantity <= 1 ? onRemove(product.variantCode) : onQuantity(product, quantity - 1)}>−</button><span>{quantity}</span><button aria-label="Add one" disabled={quantity >= product.stock} onClick={() => onQuantity(product, quantity + 1)}>＋</button><button className="remove-link" onClick={() => onRemove(product.variantCode)}>Remove</button></div></div><strong className="line-total">{money.format(product.price * quantity)}</strong></article>)}</div><aside className="checkout-card"><span className="eyebrow">DELIVERY DETAILS</span><h3>Where should we send it?</h3><form className="form-stack" onSubmit={(event) => { event.preventDefault(); onCheckout(shipping); }}><AddressFields value={shipping} onChange={setShipping} /><div className="checkout-total"><span>Order total</span><strong>{money.format(total)}</strong></div><p className="offline-note">Secure test-mode payment powered by Razorpay.</p><button className="button button-dark full-button" disabled={busy}>{busy ? "Opening secure checkout..." : "Continue to payment"}</button></form></aside></div>;
 }
 
 function SignInPrompt({ onSignIn }: { onSignIn: () => void }) {
@@ -344,7 +467,7 @@ function AccountView({ user, orders, busy, onSaveAddress, onRefresh, onSignOut }
   onRefresh: () => void;
   onSignOut: () => void;
 }) {
-  const [address, setAddress] = useState(user.address || blankAddress);
+  const [address, setAddress] = useState(user.address ? { ...blankAddress, ...user.address, email: user.address.email || user.email } : { ...blankAddress, email: user.email });
   return <div className="account-grid"><section className="panel"><div className="panel-heading"><div><span className="eyebrow">YOUR DELIVERY DETAILS</span><h3>A familiar doorstep</h3></div></div><form className="form-stack" onSubmit={(event) => { event.preventDefault(); onSaveAddress(address); }}><AddressFields value={address} onChange={setAddress} /><button className="button button-outline" disabled={busy}>Save address</button></form><button className="text-button signout-link" onClick={onSignOut}>Sign out of your account →</button></section><section className="panel orders-panel"><div className="panel-heading"><div><span className="eyebrow">FOLLOW THE THREAD</span><h3>Your orders</h3></div><button className="refresh-button" onClick={onRefresh}>↻ Refresh</button></div>{orders.length ? <div className="order-list">{orders.map((order) => <OrderCard key={order.orderId} order={order} />)}</div> : <div className="empty-inline"><span>✧</span><p>No orders yet. Your next favourite is waiting.</p></div>}</section><div className="account-email"><span>SIGNED IN AS</span><strong>{user.email}</strong></div></div>;
 }
 

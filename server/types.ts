@@ -1,6 +1,7 @@
 export type Role = "admin" | "customer";
 
 export interface Address {
+  email: string;
   fullName: string;
   phone: string;
   street: string;
@@ -53,6 +54,11 @@ export interface Order {
   carrier: string;
   trackingNumber: string;
   createdAt: string;
+}
+
+export interface CheckoutItem {
+  variantCode: string;
+  quantity: number;
 }
 
 export interface SessionUser {

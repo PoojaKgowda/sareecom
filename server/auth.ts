@@ -14,6 +14,9 @@ function sessionSecret(): string {
     if (secret.length < 32) throw new Error("If set, SESSION_SECRET must contain at least 32 characters.");
     return secret;
   }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("SESSION_SECRET must be set to a stable value of at least 32 characters in production.");
+  }
   generatedSessionSecret ??= randomBytes(32).toString("hex");
   return generatedSessionSecret;
 }
@@ -76,6 +79,20 @@ export function requireAuth(request: Request, response: Response, next: NextFunc
     clearSessionCookie(response);
     response.status(401).json({ error: "Your session has expired. Please sign in again." });
   }
+}
+
+export function optionalAuth(request: Request, response: Response, next: NextFunction): void {
+  const token = request.cookies?.[cookieName];
+  if (!token) {
+    next();
+    return;
+  }
+  try {
+    request.user = jwt.verify(token, sessionSecret(), { issuer: "loom-aura" }) as SessionUser;
+  } catch {
+    clearSessionCookie(response);
+  }
+  next();
 }
 
 export function requireAdmin(request: Request, response: Response, next: NextFunction): void {

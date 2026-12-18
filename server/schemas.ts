@@ -7,6 +7,7 @@ export const credentialsSchema = z.object({
 });
 
 export const addressSchema = z.object({
+  email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()),
   fullName: z.string().trim().min(1).max(100),
   phone: z.string().trim().min(7).max(24),
   street: z.string().trim().min(3).max(240),
@@ -28,6 +29,14 @@ export const productSchema = z.object({
 export const cartSchema = z.object({
   variantCode: z.string().trim().min(3).max(40),
   quantity: z.coerce.number().int().min(1).max(100),
+});
+
+export const checkoutSchema = z.object({
+  address: addressSchema,
+  items: z.array(cartSchema).min(1).max(100).refine(
+    (items) => new Set(items.map(({ variantCode }) => variantCode)).size === items.length,
+    "Each saree can only appear once in the checkout.",
+  ),
 });
 
 export const orderStatusSchema = z.object({

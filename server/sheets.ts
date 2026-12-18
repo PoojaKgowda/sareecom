@@ -110,6 +110,13 @@ export async function createOrderAndDecrementStock(
   await appsScriptRequest<void>("createOrderAndDecrementStock", { products, orderRow, userUpdate });
 }
 
+export async function createPaidOrderAndDecrementStock(
+  products: Array<{ variantCode: string; quantity: number }>,
+  orderRow: string[],
+): Promise<void> {
+  await appsScriptRequest<void>("createPaidOrderAndDecrementStock", { products, orderRow });
+}
+
 export function sheetReady(): void {
   getAppsScriptConfig();
 }

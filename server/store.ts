@@ -153,6 +153,7 @@ export async function listOrders(): Promise<Array<Order & { sheetRow: number }>>
     items: parseJson<OrderItem[]>(row[2], []),
     total: Number(row[3]),
     address: parseJson<Address>(row[4], {
+      email: "",
       fullName: "",
       phone: "",
       street: "",
